@@ -1,0 +1,85 @@
+name: Daily backup
+
+on:
+  schedule:
+    - cron: "30 8 * * *"   # 08:30 UTC = 3:30 AM Eastern (4:30 AM in summer)
+  workflow_dispatch: {}     # "Run workflow" button on the Actions tab
+  push:
+    branches: [main]
+    paths: [".github/workflows/backup.yml", "scripts/**"]
+
+permissions:
+  contents: write           # commit the new dump and PDFs to this repo
+
+concurrency:
+  group: backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      scratch:              # throwaway Postgres 18: every dump is test-restored before it counts as good
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: scratch
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      BACKUP_DATABASE_URL: ${{ secrets.BACKUP_DATABASE_URL }}
+      S3_ENDPOINT: https://br-shy-cell-berh1rdx.storage.c-9.us-east-2.aws.neon.tech
+      S3_REGION: us-east-2
+      S3_BUCKET: portal-plans
+      S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+      S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+      NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PostgreSQL 18 client (matches the Neon server)
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-18
+          echo "/usr/lib/postgresql/18/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - run: pip install --quiet "boto3==1.35.*" "psycopg[binary]==3.2.*"
+
+      - name: Back up database and PDFs
+        run: python scripts/backup.py
+
+      - name: Test-restore today's dump and compare every table's row count
+        run: python scripts/restore_check.py "postgresql://postgres:scratch@localhost:5432/postgres"
+
+      - name: Restore into the Neon restore-test branch too (if its secret is set)
+        env:
+          RESTORE_TEST_DATABASE_URL: ${{ secrets.RESTORE_TEST_DATABASE_URL }}
+        run: |
+          if [ -z "$RESTORE_TEST_DATABASE_URL" ]; then echo "RESTORE_TEST_DATABASE_URL not set; skipped"; exit 0; fi
+          python scripts/restore_check.py "$RESTORE_TEST_DATABASE_URL"
+
+      - name: Commit and push the backup
+        run: |
+          git config user.name "clc-backup-bot"
+          git config user.email "CLC-ESTIMATING@users.noreply.github.com"
+          git add -A db pdfs
+          if git diff --cached --quiet; then echo "nothing new"; else
+            git commit -q -m "Backup $(date -u +%Y-%m-%d)"
+            git push -q
+          fi
+
+      - name: Record success for the portal's "Last backup" line
+        if: success()
+        run: python scripts/record_run.py success
+
+      - name: Record failure
+        if: failure()
+        run: python scripts/record_run.py failure
