@@ -159,8 +159,20 @@ def neon_snapshot(today: str):
         summary["problems"].append(f"Neon snapshot failed: HTTP {e.code}")
 
 
+REQUIRED = ("BACKUP_DATABASE_URL", "BACKUP_AGE_RECIPIENT", "B2_ENDPOINT", "B2_BUCKET", "B2_KEY_ID", "B2_APP_KEY",
+            "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY")
+
+
 def main():
     WORK.mkdir(exist_ok=True)
+    missing = [k for k in REQUIRED if not os.environ.get(k, "").strip()]
+    for k in ("RESEND_API_KEY", "ADMIN_NOTIFY_EMAILS"):
+        if not os.environ.get(k, "").strip():
+            print(f"warning: secret {k} is not set, so failure emails can't be sent")
+    if missing:
+        summary["error"] = "These GitHub secrets are missing or empty: " + ", ".join(missing)
+        save_summary()
+        sys.exit(summary["error"])
     url = os.environ["BACKUP_DATABASE_URL"]
     today = dt.datetime.now(dt.timezone.utc).astimezone(dt.timezone(dt.timedelta(hours=-5))).date().isoformat()
     try:

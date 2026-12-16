@@ -22,6 +22,8 @@ def main():
         problems.append("A step of the backup job failed (often the restore check); see the run log.")
     detail = "; ".join(problems)[:2000] or None
     try:
+        if not os.environ.get("BACKUP_DATABASE_URL"):
+            raise RuntimeError("the BACKUP_DATABASE_URL secret is missing")
         with psycopg.connect(os.environ["BACKUP_DATABASE_URL"]) as conn:
             conn.execute(
                 "INSERT INTO portal.backup_run (started_at, ok, destination, db_dump_bytes, db_tables, db_rows, pdfs_copied, "
