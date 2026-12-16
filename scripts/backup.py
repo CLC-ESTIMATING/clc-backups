@@ -45,8 +45,11 @@ def recipient():
 
 
 def put(client, key: str, data: bytes, meta: dict | None = None):
-    client.put_object(Bucket=os.environ["B2_BUCKET"], Key=key, Body=pyrage.encrypt(data, [recipient()]),
-                      Metadata=meta or {}, ContentType="application/octet-stream")
+    body = pyrage.encrypt(data, [recipient()])
+    # Content-MD5: buckets with Object Lock may refuse uploads without it
+    client.put_object(Bucket=os.environ["B2_BUCKET"], Key=key, Body=body, Metadata=meta or {},
+                      ContentMD5=base64.b64encode(hashlib.md5(body).digest()).decode(),
+                      ContentType="application/octet-stream")
 
 
 def dump_database(url: str, today: str) -> bytes:
