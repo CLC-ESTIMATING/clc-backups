@@ -1,5 +1,7 @@
-summary.json
+work/
 __pycache__/
 .env
 *.env
 .venv/
+*.key
+*.age

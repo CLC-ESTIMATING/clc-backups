@@ -1,116 +1,142 @@
-"""Daily backup of the Congleton Lumber Neon database and portal PDFs into this repo.
+"""Nightly off-site backup of the whole Congleton Lumber Neon database and the portal's PDFs.
 
-Runs in GitHub Actions (see .github/workflows/backup.yml). Everything secret comes from
-environment variables set from GitHub Actions secrets; nothing secret is written to the repo.
-
-  BACKUP_DATABASE_URL   portal_backup login (read-only on portal + takeoff, may insert portal.backup_run)
-  S3_ENDPOINT, S3_REGION, S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY   read-only on portal-plans
-  NEON_API_KEY          optional: rotates the one free Neon snapshot to today's state
-
-What it writes (then the workflow commits and pushes it):
-  db/neondb-YYYY-MM-DD.dump         pg_dump custom format of the portal and takeoff schemas
-  db/neondb-YYYY-MM-DD.counts.json  exact row count of every table, for restore checks
-  pdfs/<bucket key>                 every plan/quote PDF; new or changed files are added, nothing is ever deleted
-  pdfs/manifest.json                size and ETag of each copied PDF
-  summary.json                      read by record_run.py (not committed)
+Runs in GitHub Actions (.github/workflows/backup.yml). Steps:
+  1. pg_dump of the WHOLE database (every schema: takeoff, portal, designer, public, migration, neon_auth)
+     plus an exact row count for every table.
+  2. Everything is encrypted with age to the PUBLIC key in BACKUP_AGE_RECIPIENT before upload. Only the
+     private key (kept off GitHub, by Congleton) can decrypt it.
+  3. Upload to Backblaze B2:
+       daily/YYYY-MM-DD/neondb.dump.age     B2 lifecycle hides it after 30 days, deletes a day later
+       monthly/YYYY-MM/neondb.dump.age      the first good backup each month; kept 365 days (12 monthly)
+       pdfs/<portal key>.<etag>.age         each plan/quote PDF once; never deleted by the job
+  4. restore_check.py then restores the plain dump into an empty database and compares row counts.
+The B2 key is write-only, so this job (or anyone who steals its secrets) can't delete or read backups.
+What has been copied is tracked in portal.backup_file (the B2 key can't list the bucket).
 """
 import datetime as dt
 import hashlib
 import json
 import os
-import pathlib
 import subprocess
 import sys
 import urllib.error
 import urllib.request
+import base64
 
-import boto3
 import psycopg
-from botocore.config import Config
+import pyrage
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCHEMAS = ("portal", "takeoff")
-KEEP_DUMP_DAYS = 35          # dumps older than this leave the working tree (they stay in git history)
-GITHUB_FILE_LIMIT = 95 * 1024 * 1024  # GitHub refuses files over 100 MB
+from common import WORK, b2, neon_storage
+
 PROJECT_ID = "cool-tree-60825195"
 BRANCH_ID = "br-shy-cell-berh1rdx"
+LIFECYCLE = {"daily/": (30, 1), "monthly/": (365, 1)}   # prefix -> (days to hide, days hidden before delete)
 
 summary = {"started_at": dt.datetime.now(dt.timezone.utc).isoformat(), "problems": []}
 
 
 def save_summary():
-    (ROOT / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    WORK.mkdir(exist_ok=True)
+    (WORK / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 
-def dump_database(today: str):
-    url = os.environ["BACKUP_DATABASE_URL"]
-    out = ROOT / "db" / f"neondb-{today}.dump"
-    cmd = ["pg_dump", "--format=custom", "--compress=9", "--no-owner", "--no-privileges",
-           *[f"--schema={s}" for s in SCHEMAS], f"--file={out}", url]
-    subprocess.run(cmd, check=True)
+def recipient():
+    return pyrage.x25519.Recipient.from_str(os.environ["BACKUP_AGE_RECIPIENT"].strip())
+
+
+def put(client, key: str, data: bytes, meta: dict | None = None):
+    client.put_object(Bucket=os.environ["B2_BUCKET"], Key=key, Body=pyrage.encrypt(data, [recipient()]),
+                      Metadata=meta or {}, ContentType="application/octet-stream")
+
+
+def dump_database(url: str, today: str) -> bytes:
+    out = WORK / "neondb.dump"
+    subprocess.run(["pg_dump", "--format=custom", "--compress=9", "--no-owner", "--no-privileges",
+                    f"--file={out}", url], check=True)
     counts = {}
     with psycopg.connect(url) as conn:
         tables = conn.execute(
-            "SELECT table_schema, table_name FROM information_schema.tables "
-            "WHERE table_schema = ANY(%s) AND table_type = 'BASE TABLE' ORDER BY 1, 2", (list(SCHEMAS),)).fetchall()
+            "SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE c.relkind IN ('r','p') AND n.nspname NOT LIKE 'pg\\_%%' AND n.nspname <> 'information_schema' "
+            "AND NOT c.relispartition ORDER BY 1, 2").fetchall()
         for schema, table in tables:
             counts[f"{schema}.{table}"] = conn.execute(f'SELECT count(*) FROM "{schema}"."{table}"').fetchone()[0]
-    (ROOT / "db" / f"neondb-{today}.counts.json").write_text(json.dumps(counts, indent=2), encoding="utf-8")
-    summary.update(db_file=out.name, db_dump_bytes=out.stat().st_size, db_tables=len(counts),
-                   db_rows=sum(counts.values()), db_sha256=hashlib.sha256(out.read_bytes()).hexdigest())
-    print(f"database: {len(counts)} tables, {sum(counts.values())} rows, {out.stat().st_size:,} bytes")
+    (WORK / "neondb.counts.json").write_text(json.dumps(counts, indent=2), encoding="utf-8")
+    data = out.read_bytes()
+    schemas = sorted({k.split(".")[0] for k in counts})
+    summary.update(db_dump_bytes=len(data), db_tables=len(counts), db_rows=sum(counts.values()),
+                   db_sha256=hashlib.sha256(data).hexdigest(), schemas=schemas)
+    print(f"database: {len(counts)} tables in {', '.join(schemas)}; {sum(counts.values()):,} rows; {len(data):,} bytes")
+    return data
 
 
-def prune_old_dumps(today: dt.date):
-    for f in (ROOT / "db").glob("neondb-*.*"):
-        try:
-            day = dt.date.fromisoformat(f.name[7:17])
-        except ValueError:
-            continue
-        if (today - day).days > KEEP_DUMP_DAYS:
-            f.unlink()
-            print("pruned from working tree (still in git history):", f.name)
+def upload_database(client, url: str, data: bytes, today: str):
+    counts = (WORK / "neondb.counts.json").read_bytes()
+    meta = {"sha256": summary["db_sha256"], "tables": str(summary["db_tables"]), "rows": str(summary["db_rows"])}
+    put(client, f"daily/{today}/neondb.dump.age", data, meta)
+    put(client, f"daily/{today}/neondb.counts.json.age", counts)
+    summary["db_key"] = f"daily/{today}/neondb.dump.age"
+    month = today[:7]
+    with psycopg.connect(url) as conn:
+        have = conn.execute("SELECT 1 FROM portal.backup_run WHERE ok AND monthly_key LIKE %s",
+                            (f"monthly/{month}/%",)).fetchone()
+    if not have:
+        put(client, f"monthly/{month}/neondb.dump.age", data, meta)
+        put(client, f"monthly/{month}/neondb.counts.json.age", counts)
+        summary["monthly_key"] = f"monthly/{month}/neondb.dump.age"
+        print("monthly copy:", summary["monthly_key"])
 
 
-def copy_pdfs():
-    s3 = boto3.client("s3", endpoint_url=os.environ["S3_ENDPOINT"], region_name=os.environ.get("S3_REGION", "us-east-2"),
-                      aws_access_key_id=os.environ["S3_ACCESS_KEY_ID"],
-                      aws_secret_access_key=os.environ["S3_SECRET_ACCESS_KEY"],
-                      config=Config(s3={"addressing_style": "path"}, signature_version="s3v4"))
+def copy_pdfs(client, url: str):
+    src = neon_storage()
     bucket = os.environ.get("S3_BUCKET", "portal-plans")
-    manifest_path = ROOT / "pdfs" / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
+    with psycopg.connect(url) as conn:
+        done = {(k, e) for k, e in conn.execute("SELECT source_key, source_etag FROM portal.backup_file")}
     copied = total = 0
-    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket):
+    for page in src.get_paginator("list_objects_v2").paginate(Bucket=bucket):
         for obj in page.get("Contents", []):
-            key, size, etag = obj["Key"], obj["Size"], obj["ETag"].strip('"')
+            key, etag, size = obj["Key"], obj["ETag"].strip('"'), obj["Size"]
             total += 1
-            dest = ROOT / "pdfs" / key
-            known = manifest.get(key)
-            if known and known["etag"] == etag and known["size"] == size and dest.exists():
+            if (key, etag) in done:
                 continue
-            if size > GITHUB_FILE_LIMIT:
-                summary["problems"].append(f"{key} is {size / 1e6:.0f} MB, too big for GitHub; not copied")
-                continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            s3.download_file(bucket, key, str(dest))
-            manifest[key] = {"size": size, "etag": etag, "sha256": hashlib.sha256(dest.read_bytes()).hexdigest(),
-                             "copied_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-                             "last_modified": obj["LastModified"].isoformat()}
+            data = src.get_object(Bucket=bucket, Key=key)["Body"].read()
+            dest = f"pdfs/{key}.{etag}.age"
+            put(client, dest, data, {"sha256": hashlib.sha256(data).hexdigest(), "source-key": key})
+            with psycopg.connect(url) as conn:
+                conn.execute("INSERT INTO portal.backup_file (source_key, source_etag, bytes, b2_key) VALUES (%s,%s,%s,%s) "
+                             "ON CONFLICT (source_key, source_etag) DO NOTHING", (key, etag, size, dest))
             copied += 1
-    # A key that has disappeared from the portal stays here: backups are never deleted.
-    for k in manifest:
-        if not (ROOT / "pdfs" / k).exists():
-            summary["problems"].append(f"{k} is in the manifest but missing from the backup folder")
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
     summary.update(pdfs_copied=copied, pdfs_total=total)
-    print(f"pdfs: {copied} copied, {total} in the bucket, {len(manifest)} kept in the backup")
+    print(f"pdfs: {copied} copied now, {total} in the portal bucket")
+
+
+def check_lifecycle():
+    """The B2 bucket must delete daily copies after 30 days and monthly after 365 (set once in the B2 web page)."""
+    try:
+        auth = base64.b64encode(f"{os.environ['B2_KEY_ID']}:{os.environ['B2_APP_KEY']}".encode()).decode()
+        with urllib.request.urlopen(urllib.request.Request(
+                "https://api.backblazeb2.com/b2api/v3/b2_authorize_account",
+                headers={"Authorization": "Basic " + auth}), timeout=30) as r:
+            a = json.load(r)
+        api = a["apiInfo"]["storageApi"]
+        body = json.dumps({"accountId": a["accountId"], "bucketName": os.environ["B2_BUCKET"]}).encode()
+        with urllib.request.urlopen(urllib.request.Request(api["apiUrl"] + "/b2api/v3/b2_list_buckets", data=body,
+                                                           headers={"Authorization": a["authorizationToken"]}), timeout=30) as r:
+            buckets = json.load(r)["buckets"]
+        rules = {x["fileNamePrefix"]: (x.get("daysFromUploadingToHiding"), x.get("daysFromHidingToDeleting"))
+                 for x in (buckets[0].get("lifecycleRules", []) if buckets else [])}
+        for prefix, want in LIFECYCLE.items():
+            if rules.get(prefix) != want:
+                summary["problems"].append(f"B2 lifecycle rule for {prefix} is {rules.get(prefix)}, should be {want}")
+        if buckets and buckets[0].get("bucketType") != "allPrivate":
+            summary["problems"].append("B2 bucket is not private")
+    except Exception as e:  # noqa: BLE001 - a warning, not a failed backup
+        summary["problems"].append(f"couldn't check the B2 lifecycle rules: {e}")
 
 
 def neon_snapshot(today: str):
     key = os.environ.get("NEON_API_KEY")
     if not key:
-        summary["snapshot"] = "skipped (no NEON_API_KEY secret)"
         return
     base = f"https://console.neon.tech/api/v2/projects/{PROJECT_ID}"
 
@@ -120,30 +146,29 @@ def neon_snapshot(today: str):
         with urllib.request.urlopen(req, timeout=60) as r:
             body = r.read()
             return json.loads(body) if body else {}
-    try:
-        # The Free plan keeps one manual snapshot: replace yesterday's with today's.
+    try:  # the Free plan keeps one manual snapshot: replace yesterday's with today's
         for snap in call("GET", "/snapshots").get("snapshots", []):
             if snap.get("name", "").startswith("daily-"):
                 call("DELETE", f"/snapshots/{snap['id']}")
         made = call("POST", f"/branches/{BRANCH_ID}/snapshot?name=daily-{today}")
         summary["snapshot_id"] = (made.get("snapshot") or {}).get("id")
-        summary["snapshot"] = f"daily-{today}"
     except urllib.error.HTTPError as e:
-        summary["problems"].append(f"Neon snapshot failed: HTTP {e.code} {e.read()[:200]!r}")
+        summary["problems"].append(f"Neon snapshot failed: HTTP {e.code}")
 
 
 def main():
-    today_d = dt.datetime.now(dt.timezone.utc).date()
-    today = today_d.isoformat()
-    (ROOT / "db").mkdir(exist_ok=True)
-    (ROOT / "pdfs").mkdir(exist_ok=True)
+    WORK.mkdir(exist_ok=True)
+    url = os.environ["BACKUP_DATABASE_URL"]
+    today = dt.datetime.now(dt.timezone.utc).astimezone(dt.timezone(dt.timedelta(hours=-5))).date().isoformat()
     try:
-        dump_database(today)
-        prune_old_dumps(today_d)
-        copy_pdfs()
+        client = b2()
+        data = dump_database(url, today)
+        upload_database(client, url, data, today)
+        copy_pdfs(client, url)
+        check_lifecycle()
         neon_snapshot(today)
-    except Exception as e:  # noqa: BLE001 - recorded, then the job fails
-        summary["error"] = f"{type(e).__name__}: {e}"
+    except Exception as e:  # noqa: BLE001 - recorded and emailed, then the job fails
+        summary["error"] = f"{type(e).__name__}: {e}"[:1500]
         save_summary()
         raise
     save_summary()
